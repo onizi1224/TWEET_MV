@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>設計文件</title>
+<style>:root{--fg:#1f2328;--muted:#5a6472;--border:#d9dee5;--accent:#2563a8;--code-bg:#f5f6f8;--th-bg:#eef1f5;}*{box-sizing:border-box;}body{margin:0;background:#eef0f3;color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang TC","Microsoft JhengHei","Noto Sans CJK TC",sans-serif;line-height:1.75;font-size:16px;}.doc{max-width:940px;margin:32px auto;background:#fff;padding:56px 64px;border-radius:8px;box-shadow:0 1px 6px rgba(0,0,0,.09);}h1{font-size:1.95em;border-bottom:3px solid var(--accent);padding-bottom:.3em;margin-top:0;}h2{font-size:1.42em;margin-top:2em;border-bottom:1px solid var(--border);padding-bottom:.25em;}h3{font-size:1.16em;margin-top:1.7em;color:#2c3540;}h4{font-size:1.03em;margin-top:1.35em;color:var(--muted);}a{color:var(--accent);}table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.92em;}th,td{border:1px solid var(--border);padding:8px 12px;text-align:left;vertical-align:top;}th{background:var(--th-bg);font-weight:600;}tr:nth-child(even) td{background:#fafbfc;}code{background:var(--code-bg);padding:2px 5px;border-radius:3px;font-family:"SF Mono",Menlo,Consolas,monospace;font-size:.88em;}pre{background:var(--code-bg);border:1px solid var(--border);border-radius:6px;padding:16px;overflow-x:auto;line-height:1.5;}pre code{background:none;padding:0;font-size:.85em;}blockquote{margin:1.2em 0;padding:.6em 1.2em;border-left:4px solid var(--accent);background:#f5f8fc;color:var(--muted);}hr{border:none;border-top:1px solid var(--border);margin:2.6em 0;}ul,ol{padding-left:1.5em;}</style>
+</head>
+<body>
+<main class="doc">
+<h1 id="madlib-mv">MADlib 量測驗證(M&amp;V)平台 — 設計文件</h1>
+<table>
+<thead>
+<tr>
+<th>項目</th>
+<th>內容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>文件版本</td>
+<td>v0.1(實作前對焦版)</td>
+</tr>
+<tr>
+<td>狀態</td>
+<td>待使用者最終確認</td>
+</tr>
+<tr>
+<td>適用範圍</td>
+<td>冰水主機 / 冷凍空調設備的能源 M&amp;V 預測</td>
+</tr>
+<tr>
+<td>撰寫依據</td>
+<td>與使用者逐議題討論後鎖定的決策</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>本文件是「實作前的最終對焦」。內容中的 SQL 為<strong>設計層級的示意</strong>(資料表結構大致定案;函式僅列簽章與職責),正式實作於本文件確認後進行。</p>
+</blockquote>
+<hr>
+<h2 id="1">1. 專案背景與目標</h2>
+<h3 id="11">1.1 背景</h3>
+<p>使用者既有兩個參考專案:</p>
+<ul>
+<li><strong>fit_baselin</strong> — 早期的實驗腳本集合,其中 <code>fit_baseline.py</code> 已具備連 ThingsBoard / TimescaleDB 的查詢邏輯。</li>
+<li><strong>femp-regression</strong> — 結構完整、可運作的模組化迴歸專案,使用 FEMP 10 項多項式,有 fit / verify 流程,但只吃 Excel,且預留的 DB loader 未實作。</li>
+</ul>
+<p>兩個專案僅作為<strong>參考材料</strong>(架構思路、FEMP 模型、fit+verify 流程)。其中的中信 / 體育館資料<strong>不屬於本平台的目標客戶</strong>,不納入設計。</p>
+<h3 id="12">1.2 目標</h3>
+<p>建立一套<strong>通用的、以 MADlib 實作的 M&amp;V 預測平台</strong>:</p>
+<ol>
+<li>對冰水主機 / 冷凍空調設備做能源基準線預測與量測驗證。</li>
+<li><strong>完全活在 TimescaleDB + MADlib 裡</strong> —— 零 Python、零外部程式依賴。</li>
+<li><strong>多模型可切換</strong> —— 第一版為 FEMP 10 項多項式。模型的目標變數(y)與輸入變數(x)透過 <code>key_map</code> 對應到 ThingsBoard 的 telemetry 或其衍生值(如 PLR);新增模型 = 新增一對 SQL 函式(見 §6.1),<strong>非由使用者自訂公式</strong>。</li>
+<li><strong>多客戶可重複部署</strong> —— 換客戶只需安裝TWEET分析模組 + 套用該客戶的設定,不修改任何程式碼。</li>
+<li>預測與驗證結果<strong>回寫 ThingsBoard</strong>,於 ThingsBoard dashboard 上呈現。</li>
+</ol>
+<hr>
+<h2 id="2">2. 範圍</h2>
+<h3 id="21">2.1 在範圍內</h3>
+<ul>
+<li>冰水主機 / 冷凍空調的基準模型擬合(fit)與預測(predict)。</li>
+<li>模型合格判定(CV(RMSE)、NMBE)。</li>
+<li>異常偵測與告警事件記錄。</li>
+<li>結果寫入平台結果表,並鏡射回 ThingsBoard telemetry。</li>
+<li>以設定表 + seed SQL 完成客戶部署。</li>
+<li>以 TimescaleDB 內建排程驅動。</li>
+</ul>
+<h3 id="22">2.2 不在本版範圍內</h3>
+<ul>
+<li>完整 IPMVP 節能量計算(基準期/報告期切換、節能量、不確定度)—— <strong>schema 預留欄位空間,本版不實作邏輯</strong>。</li>
+<li>統計式異常方法(±2σ/±3σ)、連續 N 點才告警 —— 未來擴充。</li>
+<li>基準老化自動警告 —— 列為 v1.x。</li>
+<li>告警的「傳達」(發 mail、跳通知)—— 平台只負責寫入資料表 / telemetry,後續由部署環境(如 ThingsBoard Rule Engine)處理。</li>
+<li>非冰機設備(馬達、AHU、整棟建築)—— 未來新增模型時再談。</li>
+<li>設定的 UI 表單 —— 本版以 SQL 部署為主。</li>
+</ul>
+<hr>
+<h2 id="3">3. 系統環境與前置條件</h2>
+<table>
+<thead>
+<tr>
+<th>項目</th>
+<th>規格 / 要求</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ThingsBoard</td>
+<td>PE 4.2.1</td>
+</tr>
+<tr>
+<td>資料庫</td>
+<td>PostgreSQL 16.10 + TimescaleDB 2.22.1</td>
+</tr>
+<tr>
+<td>分析引擎</td>
+<td>Apache MADlib 2.1.0</td>
+</tr>
+<tr>
+<td>排程</td>
+<td><strong>TimescaleDB 內建 job scheduler(<code>add_job</code>)</strong> —— pg_cron 未安裝,亦不需要</td>
+</tr>
+<tr>
+<td>部署形態</td>
+<td>一客戶一資料庫;平台與 ThingsBoard 共用同一個 PostgreSQL 實例</td>
+</tr>
+</tbody>
+</table>
+<p><strong>部署前置條件</strong>:目標資料庫須已安裝 MADlib 與 TimescaleDB。平台提供 <code>00_preflight_check.sql</code> 做環境檢查。</p>
+<hr>
+<h2 id="4">4. 整體架構</h2>
+<h3 id="41">4.1 設計原則</h3>
+<table>
+<thead>
+<tr>
+<th>原則</th>
+<th>說明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>零 Python</td>
+<td>全部以 SQL / PL/pgSQL + MADlib 實作。</td>
+</tr>
+<tr>
+<td>模型即程式碼</td>
+<td>每個模型是一對寫死的 SQL 函式,<strong>不</strong>用 metadata 表描述模型、<strong>不</strong>用動態 SQL。</td>
+</tr>
+<tr>
+<td>設定即資料</td>
+<td>客戶差異全部收斂在設定表;換客戶 = 改資料,不改程式。</td>
+</tr>
+<tr>
+<td>鬆耦合資料來源</td>
+<td>平台只讀一張標準表 <code>staging_telemetry</code>;與 ThingsBoard 之間隔一層 adapter view。</td>
+</tr>
+<tr>
+<td>簡單優先</td>
+<td>不為尚未發生的需求預建抽象。</td>
+</tr>
+</tbody>
+</table>
+<h3 id="42">4.2 架構分層</h3>
+<pre><code>┌─────────────────────────────────────────────────────────┐
+│ ThingsBoard PE 4.2.1  (ts_kv / key_dictionary / device) │
+└───────────────┬─────────────────────────▲───────────────┘
+        讀取資料 │                         │ 鏡射預測結果
+                │                         │ (pred_kw / residual / anomaly_flag)
+┌───────────────▼─────────────────────────┴───────────────┐
+│      mv  (本平台所在 schema)                              │
+│                                                          │
+│  ┌────────────┐   ┌──────────────┐   ┌────────────────┐  │
+│  │ 設定表      │   │ 模型函式      │   │ 結果表          │  │
+│  │ asset      │   │ fit_femp_10  │   │ fit_run        │  │
+│  │ key_map    │──▶│ predict_*    │──▶│ predict_detail │  │
+│  └────────────┘   │ dispatcher   │   │ predict_summary│  │
+│        │          └──────────────┘   │ anomaly_event  │  │
+│        ▼                  ▲          └────────────────┘  │
+│  staging_telemetry (view) │                              │
+│        資料來源 adapter     │  TimescaleDB add_job 排程    │
+└──────────────────────────────────────────────────────────┘
+</code></pre>
+<h3 id="43">4.3 兩個運轉迴圈</h3>
+<p>平台運轉時是兩個獨立迴圈:</p>
+<ul>
+<li><strong>擬合迴圈(偶爾跑)</strong> —— 挑一段歷史資料,算出基準係數 C0~C9。手動觸發為主,可選擇排程。</li>
+<li><strong>預測迴圈(常態跑)</strong> —— 定期(預設每小時)拿新資料,用基準係數算預測值、比對實際、判定異常、寫結果。</li>
+</ul>
+<p>兩者的連動見 §7。</p>
+<hr>
+<h2 id="5-schema">5. 資料模型(Schema)</h2>
+<p>所有物件位於 schema <code>mv</code>。以下為設計層級結構。</p>
+<h3 id="51">5.1 設定表</h3>
+<h4 id="mvasset"><code>mv.asset</code> — 資產(冰機系統)設定</h4>
+<pre><code class="language-sql">CREATE TABLE mv.asset (
+    id                serial PRIMARY KEY,
+    name              text        NOT NULL,           -- 例:'A 冰機系統'
+    customer          text        NOT NULL,           -- 客戶名稱
+    model_code        text        NOT NULL DEFAULT 'FEMP_10',
+    rated_rt          numeric     NOT NULL,            -- 額定冷凍噸(算 PLR 用)
+    timezone          text        NOT NULL DEFAULT 'Asia/Taipei',
+    oper_start        time        NOT NULL DEFAULT '07:00',  -- 營業時段起
+    oper_end          time        NOT NULL DEFAULT '21:00',  -- 營業時段訖
+    predict_interval  interval    NOT NULL DEFAULT '1 hour', -- 預測頻率(per-asset)
+    anomaly_threshold numeric              DEFAULT NULL,     -- NULL=用 3×CV(RMSE);有值=固定門檻
+    cvrmse_limit      numeric     NOT NULL DEFAULT 0.30,     -- 模型合格上限(可調)
+    nmbe_limit        numeric     NOT NULL DEFAULT 0.10,     -- 模型合格上限(可調)
+    mirror_to_tb      boolean     NOT NULL DEFAULT true,     -- 是否鏡射結果回 TB
+    created_at        timestamptz NOT NULL DEFAULT now()
+);
+</code></pre>
+<h4 id="mvkey_map"><code>mv.key_map</code> — 資料對應表</h4>
+<p>把模型需要的「邏輯輸入名」對應到 ThingsBoard 實際的 device + telemetry key。<strong>客戶差異主要收斂在這張表</strong>。</p>
+<pre><code class="language-sql">CREATE TABLE mv.key_map (
+    asset_id      integer NOT NULL REFERENCES mv.asset(id) ON DELETE CASCADE,
+    logical_name  text    NOT NULL,   -- T_chws / T_wb / RT / P_kw / status
+    device_id     uuid    NOT NULL,   -- 指向 ThingsBoard device.id
+    telemetry_key text    NOT NULL,   -- 該 device 在 TB 裡的 key 名
+    scale         numeric NOT NULL DEFAULT 1,   -- 單位換算用
+    offset        numeric NOT NULL DEFAULT 0,
+    PRIMARY KEY (asset_id, logical_name)
+);
+</code></pre>
+<blockquote>
+<p>「一台冰機系統由哪些 device 組成」由 <code>SELECT DISTINCT device_id FROM key_map WHERE asset_id = ?</code> 自動衍生,不需另建表。device 本身住在 ThingsBoard 的 <code>device</code> 表,平台僅以 uuid 參照。</p>
+</blockquote>
+<h3 id="52-adapter">5.2 資料來源 Adapter</h3>
+<h4 id="mvstaging_telemetry"><code>mv.staging_telemetry</code> — 標準時序視圖</h4>
+<p>平台所有運算只讀這張 view。它把 ThingsBoard 的 <code>ts_kv</code> 翻譯成標準格式。<strong>對所有 ThingsBoard 客戶通用</strong>;未來若有非 TB 來源,只需替換這支 view。</p>
+<pre><code class="language-sql">CREATE VIEW mv.staging_telemetry AS
+SELECT km.asset_id,
+       km.logical_name,
+       to_timestamp(t.ts / 1000)                                   AS ts,
+       COALESCE(t.dbl_v, t.long_v::double precision) * km.scale
+         + km.offset                                               AS value
+FROM   ts_kv t
+JOIN   key_dictionary kd ON kd.key_id = t.key
+JOIN   mv.key_map km
+       ON km.device_id = t.entity_id
+      AND km.telemetry_key = kd.key;
+</code></pre>
+<h3 id="53">5.3 結果表</h3>
+<h4 id="mvfit_run"><code>mv.fit_run</code> — 擬合紀錄</h4>
+<pre><code class="language-sql">CREATE TABLE mv.fit_run (
+    id            bigserial PRIMARY KEY,
+    asset_id      integer     NOT NULL REFERENCES mv.asset(id),
+    model_code    text        NOT NULL,
+    train_start   timestamptz NOT NULL,
+    train_end     timestamptz NOT NULL,
+    n             integer,                 -- 有效樣本數
+    r2            numeric,
+    rmse          numeric,
+    cvrmse        numeric,
+    nmbe          numeric,
+    coeffs        jsonb,                   -- {&quot;C0&quot;:..., &quot;C1&quot;:..., ... &quot;C9&quot;:...}
+    is_acceptable boolean,                 -- 對照 cvrmse_limit / nmbe_limit
+    is_active     boolean     NOT NULL DEFAULT true,  -- 同一 asset 僅一筆為 true
+    fitted_at     timestamptz NOT NULL DEFAULT now()
+);
+</code></pre>
+<blockquote>
+<p><strong>一次只有一組 active 係數</strong>:重新擬合時,舊紀錄 <code>is_active</code> 改 false(保留作審計),新紀錄設 true。</p>
+</blockquote>
+<h4 id="mvpredict_detail"><code>mv.predict_detail</code> — 逐筆預測</h4>
+<p>資料量大,建議建為 <strong>TimescaleDB hypertable</strong>。</p>
+<pre><code class="language-sql">CREATE TABLE mv.predict_detail (
+    asset_id       integer     NOT NULL,
+    ts             timestamptz NOT NULL,
+    fit_run_id     bigint      NOT NULL REFERENCES mv.fit_run(id),
+    actual_kw      numeric,
+    yhat_kw        numeric,                -- 預測值
+    residual       numeric,                -- actual_kw - yhat_kw
+    residual_ratio numeric,                -- residual / actual_kw
+    is_anomaly     boolean     NOT NULL DEFAULT false,
+    PRIMARY KEY (asset_id, ts)
+);
+</code></pre>
+<h4 id="mvpredict_summary"><code>mv.predict_summary</code> — 每次預測的彙總指標</h4>
+<pre><code class="language-sql">CREATE TABLE mv.predict_summary (
+    id           bigserial PRIMARY KEY,
+    asset_id     integer     NOT NULL,
+    fit_run_id   bigint      NOT NULL,
+    period_start timestamptz NOT NULL,
+    period_end   timestamptz NOT NULL,
+    n            integer,
+    r2  numeric, rmse numeric, cvrmse numeric, nmbe numeric,
+    mpe numeric, mape numeric,             -- 平均(絕對)比例誤差
+    created_at   timestamptz NOT NULL DEFAULT now()
+);
+</code></pre>
+<h4 id="mvanomaly_event"><code>mv.anomaly_event</code> — 異常事件</h4>
+<pre><code class="language-sql">CREATE TABLE mv.anomaly_event (
+    id             bigserial PRIMARY KEY,
+    asset_id       integer     NOT NULL,
+    ts             timestamptz NOT NULL,
+    actual_kw      numeric,
+    yhat_kw        numeric,
+    residual_ratio numeric,
+    threshold      numeric,                -- 當下採用的門檻
+    severity       text,                   -- 'HIGH' / 'MEDIUM' …(本版可先單一等級)
+    created_at     timestamptz NOT NULL DEFAULT now()
+);
+</code></pre>
+<h3 id="54">5.4 系統表</h3>
+<h4 id="mvplatform_version"><code>mv.platform_version</code> — 平台版本</h4>
+<pre><code class="language-sql">CREATE TABLE mv.platform_version (
+    version      text        NOT NULL,
+    installed_at timestamptz NOT NULL DEFAULT now()
+);
+</code></pre>
+<h3 id="55-ipmvp">5.5 IPMVP 預留</h3>
+<p><code>fit_run</code> 與 <code>predict_summary</code> 已可承載基準期/報告期概念。完整 IPMVP 節能量計算將另加 <code>saving_run</code> 表,預計 v2 實作。</p>
+<hr>
+<h2 id="6">6. 模型設計</h2>
+<h3 id="61-sql">6.1 核心原則:模型即 SQL 函式</h3>
+<ul>
+<li>每個模型 = <strong>一對寫死的 PL/pgSQL 函式</strong>:<code>fit_&lt;model&gt;</code> 與 <code>predict_&lt;model&gt;</code>。</li>
+<li><strong>不</strong>使用「模型 metadata 表 + 動態 SQL」,因此無 SQL injection 風險、型別安全、易除錯。</li>
+<li>模型沒有「版本」欄位;公式調整即視為平台版本升級。</li>
+<li>新增模型 = 新增一對函式 + dispatcher 增加一個分支(屬平台升級行為,非客戶設定)。</li>
+</ul>
+<h3 id="62-femp_10">6.2 FEMP_10 模型</h3>
+<p>第一版唯一模型。公式(與 FEMP M&amp;V Guidelines 一致):</p>
+<pre><code>P = C0 + C1·Tchws + C2·Tchws² + C3·Twb + C4·Twb²
+      + C5·PLR + C6·PLR² + C7·(Tchws·Twb)
+      + C8·(Tchws·PLR) + C9·(Twb·PLR)
+</code></pre>
+<p><strong>輸入(logical_name)</strong></p>
+<table>
+<thead>
+<tr>
+<th>logical_name</th>
+<th>意義</th>
+<th>備註</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>T_chws</code></td>
+<td>冰水出水溫度(°C)</td>
+<td>模型輸入</td>
+</tr>
+<tr>
+<td><code>T_wb</code></td>
+<td>外氣濕球溫度(°C)</td>
+<td>模型輸入</td>
+</tr>
+<tr>
+<td><code>RT</code></td>
+<td>即時冷負載(冷凍噸)</td>
+<td>算 PLR 用;直接對應 TB telemetry</td>
+</tr>
+<tr>
+<td><code>P_kw</code></td>
+<td>主機功率(kW)</td>
+<td>目標變數</td>
+</tr>
+<tr>
+<td><code>status</code></td>
+<td>運轉狀態</td>
+<td>只取運轉中(&gt;0)的資料</td>
+</tr>
+</tbody>
+</table>
+<p><strong>PLR 計算</strong>:<code>PLR = 即時RT ÷ 額定RT</code>。兩個 RT 要分清楚:</p>
+<ul>
+<li><strong>即時 RT</strong> —— 當下的冷負載(冷凍噸),隨時間變動,由 <code>key_map</code> 直接對應 ThingsBoard telemetry(<code>logical_name = RT</code>)。</li>
+<li><strong>額定 RT(<code>rated_rt</code>)</strong> —— 冰機銘牌的固定額定冷凍能力,存於 <code>asset</code> 表。</li>
+</ul>
+<p>本版假設客戶 TB 都有即時 RT 訊號;若日後遇到沒有的客戶,再加回「<code>flow_m3h × ΔT</code> 物理推算」作為 fallback(見 §10)。</p>
+<p><strong>資料前處理</strong>:僅取營業時段(<code>oper_start</code>~<code>oper_end</code>,依 asset 時區)、僅取運轉中(<code>status &gt; 0</code>)、剔除不合理值。</p>
+<p><strong>擬合方法</strong>:<code>madlib.linregr_train</code>(最小平方法 OLS)。</p>
+<h3 id="63">6.3 函式簽章(設計層級)</h3>
+<pre><code class="language-sql">-- 擬合:回傳新建的 fit_run.id
+mv.fit_femp_10(p_asset_id integer,
+                    p_train_start timestamptz,
+                    p_train_end timestamptz) RETURNS bigint
+
+-- 預測:對指定區間逐筆算 yhat、殘差,寫入 predict_detail / predict_summary / anomaly_event
+mv.predict_femp_10(p_asset_id integer,
+                        p_fit_run_id bigint,
+                        p_pred_start timestamptz,
+                        p_pred_end timestamptz) RETURNS void
+</code></pre>
+<h3 id="64-dispatcher">6.4 多模型切換(Dispatcher)</h3>
+<p><code>asset.model_code</code> 決定該資產用哪個模型;一支 dispatcher 程序負責分派:</p>
+<pre><code class="language-sql">CREATE PROCEDURE mv.run_fit(p_asset_id integer,
+                                 p_train_start timestamptz,
+                                 p_train_end timestamptz)
+AS $$
+DECLARE v_model text;
+BEGIN
+  SELECT model_code INTO v_model FROM mv.asset WHERE id = p_asset_id;
+  CASE v_model
+    WHEN 'FEMP_10' THEN
+        -- 1) 擬合  2) 設 active  3) 自動重跑訓練期後的預測(見 §7.1)
+        ...
+    -- 未來新增模型 = 增加一個 WHEN 分支
+    ELSE RAISE EXCEPTION '未知的 model_code: %', v_model;
+  END CASE;
+END;
+$$ LANGUAGE plpgsql;
+</code></pre>
+<hr>
+<h2 id="7">7. 執行時行為</h2>
+<h3 id="71-fit">7.1 擬合(Fit)</h3>
+<table>
+<thead>
+<tr>
+<th>項目</th>
+<th>設計</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>觸發方式</td>
+<td>手動為主(<code>CALL mv.run_fit(asset, 起, 訖)</code>);可選擇用 <code>add_job</code> 排程定期重擬合。</td>
+</tr>
+<tr>
+<td>作用係數</td>
+<td>每個 asset 任何時刻僅一組 <code>is_active = true</code>。</td>
+</tr>
+<tr>
+<td>重擬合行為</td>
+<td>一個動作內完成:①算新係數 ②舊係數轉 inactive、新係數設 active ③<strong>自動重跑</strong>「訓練期結束 → 現在」的預測,覆蓋舊 <code>predict_detail</code> ④重新判定該區間異常。</td>
+</tr>
+<tr>
+<td>合格判定</td>
+<td>擬合完即算 CV(RMSE)、NMBE,對照 <code>asset.cvrmse_limit</code> / <code>nmbe_limit</code>,寫入 <code>fit_run.is_acceptable</code>;不合格則於日誌警告。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>重擬合範例</strong>:6/10 以 3/1~5/31 為訓練期重擬合 → 系統自動把 6/1~6/10 的預測用新係數重算。6/1 之前(訓練資料本身)不動。</p>
+<p><strong>已知限制</strong>:重擬合為手動時,從「條件改變」到「實際重擬合」之間,即時監控仍用舊基準。緩解方式:① 重擬合的自動補算會回頭修正歷史資料;② 需消除即時落差者,可將 <code>run_fit</code> 排程化(如每季)。基準老化自動警告列為 v1.x。</p>
+<h3 id="72-predict">7.2 預測(Predict)</h3>
+<table>
+<thead>
+<tr>
+<th>項目</th>
+<th>設計</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>觸發方式</td>
+<td>由 TimescaleDB <code>add_job</code> 排程驅動。</td>
+</tr>
+<tr>
+<td>頻率</td>
+<td>預設每小時;每個 asset 可由 <code>predict_interval</code> 自訂。</td>
+</tr>
+<tr>
+<td>處理範圍</td>
+<td>每次處理「上次預測之後 → 現在」的新資料(原始資料為每分鐘一筆)。</td>
+</tr>
+<tr>
+<td>動作</td>
+<td>用 active 係數算 yhat、殘差、殘差比例 → 寫 <code>predict_detail</code> → 判定異常 → 更新 <code>predict_summary</code> → 鏡射回 TB。</td>
+</tr>
+</tbody>
+</table>
+<h3 id="73">7.3 結果落地</h3>
+<p>平台寫入<strong>自身的 4 張結果表</strong>(真相來源),<strong>並鏡射回 ThingsBoard</strong>(核心需求 —— 最終目的是在 TB dashboard 呈現)。</p>
+<table>
+<thead>
+<tr>
+<th>目的地</th>
+<th>內容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>平台結果表</td>
+<td><code>fit_run</code>、<code>predict_detail</code>、<code>predict_summary</code>、<code>anomaly_event</code></td>
+</tr>
+<tr>
+<td>ThingsBoard <code>ts_kv</code></td>
+<td>寫到「持有實際功率的那個電表 device」,以加前綴的新 key:<code>mv_pred_kw</code>、<code>mv_residual</code>、<code>mv_anomaly_flag</code>,方便 dashboard 同圖疊「實際 vs 預測」。受 <code>asset.mirror_to_tb</code> 控制。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>已知限制(鏡射回 TB)</strong>:直接 INSERT <code>ts_kv</code> 時,ThingsBoard 的時間序列圖表正常顯示;但「最新值」類元件因有快取,可能延遲更新。因採每小時批次、非即時,影響可接受。</p>
+<h3 id="74">7.4 模型合格判定</h3>
+<p>依 <strong>ASHRAE Guideline 14</strong> 的統計指標。門檻<strong>做成可設定</strong>(<code>asset.cvrmse_limit</code>、<code>nmbe_limit</code>),預設值採業界常用參考值:</p>
+<table>
+<thead>
+<tr>
+<th>指標</th>
+<th>意義</th>
+<th>逐時資料常用上限</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CV(RMSE)</td>
+<td>誤差相對平均值的離散程度</td>
+<td>≤ 30%</td>
+</tr>
+<tr>
+<td>NMBE</td>
+<td>預測有無系統性偏差</td>
+<td>≤ ±10%</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>預設值為業界廣泛引用之數值。實際部署時,應由 M&amp;V 人員依手上的 Guideline 14 / CNS 50015 / 專案合約核實後填入設定。</p>
+</blockquote>
+<h3 id="75">7.5 異常告警</h3>
+<table>
+<thead>
+<tr>
+<th>項目</th>
+<th>設計</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>判定法</td>
+<td><code>\|residual_ratio\| &gt; 門檻</code> 即記一筆 <code>anomaly_event</code>。</td>
+</tr>
+<tr>
+<td>預設門檻</td>
+<td><code>3 × CV(RMSE)</code>(隨模型品質自動調整;類似「3 個標準差」概念)。</td>
+</tr>
+<tr>
+<td>覆寫</td>
+<td><code>asset.anomaly_threshold</code> 有值時改用該固定門檻。</td>
+</tr>
+<tr>
+<td>告警傳達</td>
+<td>平台僅負責寫入資料表與 telemetry;後續通知由部署環境(如 TB Rule Engine)處理。</td>
+</tr>
+</tbody>
+</table>
+<h3 id="76-timescaledb-jobs">7.6 排程(TimescaleDB Jobs)</h3>
+<p>使用 TimescaleDB 內建排程,不需 pg_cron。建議於平台安裝時建立一支總排程:</p>
+<pre><code class="language-sql">-- 每小時跑一次,內部巡所有「到期」的 asset 並各自預測
+SELECT add_job('mv.run_all_predictions', '1 hour'::interval);
+</code></pre>
+<p><code>run_all_predictions</code> 依各 asset 的 <code>predict_interval</code> 與上次預測時間,判斷哪些到期、逐一預測。重擬合若需排程,另以 <code>add_job</code> 設定。</p>
+<hr>
+<h2 id="8">8. 設定與部署</h2>
+<h3 id="81-helper">8.1 Helper 函式</h3>
+<p>平台提供輔助函式,讓客戶 seed 檔更簡潔並內建驗證。屬平台 SQL 的一部分,非外部程式。</p>
+<table>
+<thead>
+<tr>
+<th>Helper</th>
+<th>職責</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>create_asset(...)</code></td>
+<td>建立 asset;驗證 <code>model_code</code> 在白名單、<code>rated_rt &gt; 0</code>、營業時段合理;回傳 <code>asset_id</code>。</td>
+</tr>
+<tr>
+<td><code>add_key_mapping(...)</code></td>
+<td>新增 key_map 一筆;驗證 asset 存在、<code>logical_name</code> 合法、<code>device_id</code> 存在於 TB、telemetry key 有資料;以 UPSERT 寫入(重跑不報錯)。</td>
+</tr>
+<tr>
+<td><code>set_asset_param(asset_id, key, value)</code></td>
+<td>修改 asset 單一參數並驗證。</td>
+</tr>
+<tr>
+<td><code>remove_asset(asset_id)</code></td>
+<td>刪除 asset 並連帶清除其 key_map / 結果資料。</td>
+</tr>
+</tbody>
+</table>
+<h3 id="82-seed">8.2 客戶 seed 檔</h3>
+<p>每個客戶一份 <code>.sql</code>,以 helper 撰寫,整段包在 <code>DO</code> 區塊內(任一步出錯整批 rollback):</p>
+<pre><code class="language-sql">-- customer_A_seed.sql
+DO $$
+DECLARE v_asset_id integer;
+BEGIN
+  v_asset_id := mv.create_asset(
+    p_name =&gt; 'A 冰機系統', p_customer =&gt; '客戶 A',
+    p_model_code =&gt; 'FEMP_10', p_rated_rt =&gt; 46.3
+  );
+  PERFORM mv.add_key_mapping(v_asset_id, 'T_chws', '&lt;冰水主機 uuid&gt;', 'ChW_S_T');
+  PERFORM mv.add_key_mapping(v_asset_id, 'T_wb',   '&lt;OA uuid&gt;',       'WB');
+  PERFORM mv.add_key_mapping(v_asset_id, 'RT',     '&lt;冰水主機 uuid&gt;', 'RT');
+  PERFORM mv.add_key_mapping(v_asset_id, 'P_kw',   '&lt;電表 uuid&gt;',     'kW');
+  PERFORM mv.add_key_mapping(v_asset_id, 'status', '&lt;冰水主機 uuid&gt;', 'ST');
+END $$;
+</code></pre>
+<h3 id="83">8.3 部署包結構</h3>
+<pre><code>femp-mv-platform/
+├── install/
+│   ├── 00_preflight_check.sql   # 檢查 MADlib / TimescaleDB
+│   ├── 01_schema.sql            # 建立 mv schema 與所有資料表
+│   ├── 02_tb_adapter.sql        # staging_telemetry view(資料來源 adapter)
+│   ├── 03_helper_functions.sql  # create_asset / add_key_mapping / ...
+│   ├── 04_model_functions.sql   # fit_femp_10 / predict_femp_10
+│   ├── 05_runtime.sql           # dispatcher / run_fit / run_predict / run_all_predictions / 排程
+│   └── install.sql              # 依序執行 01→05 的總檔
+├── customers/
+│   ├── customer_template.sql    # 客戶 seed 範本
+│   └── customer_&lt;X&gt;.sql         # 各客戶實際設定
+└── tools/
+    └── tb_diagnostics.sql       # 查詢 TB device / telemetry key 的診斷工具
+</code></pre>
+<blockquote>
+<p><strong>檔案編號 = 建置順序 = 相依順序。</strong> <code>02_tb_adapter.sql</code>(<code>staging_telemetry</code> view)必須排在 <code>04_model_functions.sql</code> 之前 —— 因為模型函式相依於這支 view。<code>install.sql</code> 依 <code>01 → 05</code> 順序執行。逐項建置步驟見《實作指引》§2、§6。</p>
+</blockquote>
+<h3 id="84">8.4 安裝流程(新客戶)</h3>
+<ol>
+<li><code>psql -f install/00_preflight_check.sql</code> — 確認 MADlib、TimescaleDB 就緒。</li>
+<li><code>psql -f install/install.sql</code> — 安裝整個平台(schema、所有函式、排程)。</li>
+<li>以 <code>tools/tb_diagnostics.sql</code> 查出該客戶的 device UUID 與 telemetry key 名。</li>
+<li>複製 <code>customer_template.sql</code> 改成 <code>customer_&lt;X&gt;.sql</code>,<code>psql -f</code> 套用。</li>
+</ol>
+<p>完成後即可手動跑首次 <code>run_fit</code>,排程預測自動運轉。</p>
+<h3 id="85">8.5 版本升級策略</h3>
+<table>
+<thead>
+<tr>
+<th>對象</th>
+<th>策略</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>函式 / 程序</td>
+<td>一律 <code>CREATE OR REPLACE</code>,冪等;升級 = 重跑 <code>install.sql</code>。</td>
+</tr>
+<tr>
+<td>版本記錄</td>
+<td><code>mv.platform_version</code> 記錄目前版本。</td>
+</tr>
+<tr>
+<td>資料表結構</td>
+<td>首次真正需要 <code>ALTER TABLE</code> 時,才引入編號 migration 檔(<code>upgrade/Vn__*.sql</code>)。本版不預建此框架。</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="9">9. 參考標準</h2>
+<table>
+<thead>
+<tr>
+<th>層級</th>
+<th>標準</th>
+<th>角色</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>方法論</td>
+<td><strong>IPMVP</strong>(國際節能績效量測與驗證規範)</td>
+<td>台灣 M&amp;V 實務主幹</td>
+</tr>
+<tr>
+<td>方法論(國家標準)</td>
+<td><strong>CNS 50015</strong>(2023,依 ISO 50015)</td>
+<td>台灣能源績效量測與查證國家標準</td>
+</tr>
+<tr>
+<td>基準模型</td>
+<td><strong>FEMP M&amp;V Guidelines</strong></td>
+<td>FEMP 10 項多項式出處</td>
+</tr>
+<tr>
+<td>統計判定</td>
+<td><strong>ASHRAE Guideline 14</strong></td>
+<td>CV(RMSE)、NMBE 等模型合格指標</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>方法論標準(IPMVP / CNS 50015)規範流程,不訂死合格數字;具體門檻數值來自 ASHRAE Guideline 14,屬業界參考值。故平台將門檻設計為可設定,部署時依專案核實填入。</p>
+</blockquote>
+<hr>
+<h2 id="10">10. 待辦與未來擴充</h2>
+<table>
+<thead>
+<tr>
+<th>項目</th>
+<th>說明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>完整 IPMVP 節能量計算</td>
+<td>加 <code>saving_run</code> 表與基準期/報告期邏輯。</td>
+</tr>
+<tr>
+<td>進階異常方法</td>
+<td>統計區間(±2σ/±3σ)、連續 N 點才告警。</td>
+</tr>
+<tr>
+<td>基準老化警告</td>
+<td>殘差系統性偏移時提示重擬合(v1.x)。</td>
+</tr>
+<tr>
+<td>新模型</td>
+<td>增 <code>fit_/predict_</code> 函式對 + dispatcher 分支。</td>
+</tr>
+<tr>
+<td>設定 UI</td>
+<td>取代手寫 seed SQL(需額外工具,與「零外部依賴」取捨)。</td>
+</tr>
+<tr>
+<td>RT 物理推算 fallback</td>
+<td>客戶 TB 無即時 RT 訊號時,改用 <code>flow_m3h × ΔT</code> 推算即時 RT。</td>
+</tr>
+<tr>
+<td>Migration 框架</td>
+<td>首次資料表結構變更時引入。</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2 id="11_1">11. 名詞解釋</h2>
+<table>
+<thead>
+<tr>
+<th>名詞</th>
+<th>白話說明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>M&amp;V(量測驗證)</td>
+<td>用量測資料驗證能源使用 / 節能成效的方法。</td>
+</tr>
+<tr>
+<td>基準(Baseline)</td>
+<td>一段「正常運轉」歷史資料代表的用電規律,作為比對標準。</td>
+</tr>
+<tr>
+<td>擬合(Fit)</td>
+<td>用歷史資料算出模型係數(C0~C9)的過程。</td>
+</tr>
+<tr>
+<td>預測(Predict)</td>
+<td>用係數代入當下條件,算出「應該用多少 kW」。</td>
+</tr>
+<tr>
+<td>殘差(Residual)</td>
+<td>實際值 − 預測值,即「模型猜錯多少」。</td>
+</tr>
+<tr>
+<td>RMSE</td>
+<td>均方根誤差;典型上猜錯多少 kW,越小越好。</td>
+</tr>
+<tr>
+<td>CV(RMSE)</td>
+<td>RMSE ÷ 平均用電,換成百分比,便於不同設備公平比較。</td>
+</tr>
+<tr>
+<td>NMBE</td>
+<td>正規化平均偏差;模型有無系統性偏高/偏低,越接近 0 越好。</td>
+</tr>
+<tr>
+<td>R²</td>
+<td>判定係數;模型解釋了多少用電變化,0~1,越接近 1 越好。</td>
+</tr>
+<tr>
+<td>PLR</td>
+<td>部分負載率 = 實際冷負載 ÷ 額定冷負載。</td>
+</tr>
+<tr>
+<td>RT</td>
+<td>冷凍噸,冷量單位(1 RT ≈ 3.517 kW)。</td>
+</tr>
+<tr>
+<td>MADlib</td>
+<td>PostgreSQL 上的資料庫內機器學習 / 統計函式庫。</td>
+</tr>
+<tr>
+<td>TimescaleDB add_job</td>
+<td>TimescaleDB 內建的排程器,可在資料庫內定期執行程序。</td>
+</tr>
+<tr>
+<td>Hypertable</td>
+<td>TimescaleDB 針對時序資料優化的資料表型態。</td>
+</tr>
+<tr>
+<td>Adapter / staging</td>
+<td>把外部資料來源轉成平台標準格式的中介層。</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<p><em>本文件為實作前對焦版本。經確認後,即依本設計撰寫 <code>install/</code> 下的 SQL 模組。</em></p>
+</main>
+</body>
+</html>
